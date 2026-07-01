@@ -200,7 +200,7 @@ class _RequestTimeoutMiddleware(_BaseHTTPMiddleware):
 app.add_middleware(_RequestTimeoutMiddleware)
 
 # ========= AUTH =========
-from routes.auth_routes import setup_auth_routes, SESSION_COOKIE
+from routes.auth_routes import setup_auth_routes, SESSION_COOKIE, TOKEN_TTL
 
 auth_manager = AuthManager()
 app.state.auth_manager = auth_manager
@@ -309,6 +309,40 @@ if AUTH_ENABLED:
                 return False
         return True
 
+    # --- Trusted reverse-proxy SSO (oauth2-proxy / Keycloak, Authelia, …) ---
+    # When an upstream auth proxy has already verified the user it forwards the
+    # user's email in a header. We honor it ONLY when a shared secret (injected
+    # by the ingress, so a client cannot forge it) matches, and NEVER on /api
+    # paths (those authenticate via API token / session cookie). Matching users
+    # are auto-provisioned so SSO identities map to real per-user Odysseus
+    # accounts instead of one shared login.
+    _PROXY_SSO_ENABLED = os.getenv("PROXY_SSO_ENABLED", "false").lower() == "true"
+    _PROXY_SSO_SECRET = os.getenv("PROXY_SSO_SECRET", "")
+    _PROXY_SSO_SECRET_HEADER = os.getenv("PROXY_SSO_SECRET_HEADER", "x-sso-secret").lower()
+    _PROXY_SSO_EMAIL_HEADER = os.getenv("PROXY_SSO_EMAIL_HEADER", "x-auth-request-email").lower()
+    _PROXY_SSO_ADMINS = {
+        _e.strip().lower()
+        for _e in os.getenv("PROXY_SSO_ADMIN_EMAILS", "").split(",")
+        if _e.strip()
+    }
+    if _PROXY_SSO_ENABLED and _PROXY_SSO_SECRET:
+        logger.info("Trusted reverse-proxy SSO enabled (email header: %s)", _PROXY_SSO_EMAIL_HEADER)
+
+    def _proxy_sso_user(request: Request, path: str):
+        """Return the trusted, proxy-asserted SSO email to log in as, or None.
+        Guarded by a shared-secret header and never active on /api."""
+        if not _PROXY_SSO_ENABLED or not _PROXY_SSO_SECRET:
+            return None
+        if path.startswith("/api/"):
+            return None
+        sec = request.headers.get(_PROXY_SSO_SECRET_HEADER, "")
+        if not sec or not secrets.compare_digest(sec, _PROXY_SSO_SECRET):
+            return None
+        email = (request.headers.get(_PROXY_SSO_EMAIL_HEADER) or "").strip().lower()
+        if not email or "@" not in email:
+            return None
+        return email
+
     class AuthMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
             path = request.url.path
@@ -415,6 +449,32 @@ if AUTH_ENABLED:
             # --- Cookie-based session auth ---
             token = request.cookies.get(SESSION_COOKIE)
             if not auth_manager.validate_token(token):
+                # Trusted reverse-proxy SSO: transparently provision + mint a
+                # session for a proxy-asserted user so it maps to a real
+                # per-user account (see _proxy_sso_user above).
+                _sso_user = _proxy_sso_user(request, path)
+                if _sso_user:
+                    if _sso_user not in auth_manager.users:
+                        auth_manager.create_user(
+                            _sso_user,
+                            secrets.token_urlsafe(32),
+                            is_admin=(_sso_user in _PROXY_SSO_ADMINS),
+                        )
+                    _sso_token = auth_manager.create_session_trusted(_sso_user)
+                    if _sso_token:
+                        request.state.current_user = _sso_user
+                        request.state.api_token = False
+                        _resp = await call_next(request)
+                        _resp.set_cookie(
+                            key=SESSION_COOKIE,
+                            value=_sso_token,
+                            httponly=True,
+                            samesite="lax",
+                            secure=os.getenv("SECURE_COOKIES", "false").lower() == "true",
+                            path="/",
+                            max_age=TOKEN_TTL,
+                        )
+                        return _resp
                 if path.startswith("/api/"):
                     return JSONResponse(status_code=401, content={"error": "Not authenticated"})
                 return RedirectResponse(url="/login", status_code=302)
